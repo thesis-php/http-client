@@ -2,12 +2,14 @@
 
 declare(strict_types=1);
 
-namespace Thesis\HttpClient\Internal;
+namespace Thesis\Http\Client\Internal;
 
+use Thesis\Async\Cancelled;
+use Thesis\Http\BodyReader;
 use Thesis\Http\Headers;
-use Thesis\Http\StreamingBody;
-use Thesis\HttpProtocol\Http1\ChunkedReader;
-use Thesis\HttpProtocol\Http1\FixedLengthReader;
+use Thesis\Http\Internal\Http1\ChunkedReader;
+use Thesis\Http\Internal\Http1\FixedLengthReader;
+use Thesis\Io\ExclusiveReader;
 use Thesis\Io\IoException;
 use Thesis\Io\StreamClosed;
 use Thesis\Net\Socket;
@@ -15,7 +17,7 @@ use Thesis\Net\Socket;
 /**
  * @internal
  */
-final class ResponseBody extends StreamingBody
+final class ResponseBody extends ExclusiveReader implements BodyReader
 {
     #[\Override]
     public ?int $size {
@@ -53,7 +55,7 @@ final class ResponseBody extends StreamingBody
         $this->finish(complete: false);
     }
 
-    protected function readPayload(int $max): ?string
+    protected function doRead(int $max): ?string
     {
         if ($this->isClosed) {
             throw new StreamClosed('The response body is closed.');
@@ -74,6 +76,10 @@ final class ResponseBody extends StreamingBody
             $this->finish(complete: false);
 
             throw $failure;
+        } catch (Cancelled $cancelled) {
+            $this->close();
+
+            throw $cancelled;
         }
 
         if ($bytes === null || ($this->reader instanceof FixedLengthReader && $this->reader->remaining === 0)) {
@@ -92,6 +98,7 @@ final class ResponseBody extends StreamingBody
     {
         $release = $this->release;
         $this->release = null;
+
         if ($release !== null) {
             $release($this->socket, $complete);
         }

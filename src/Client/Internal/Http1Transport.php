@@ -2,27 +2,26 @@
 
 declare(strict_types=1);
 
-namespace Thesis\HttpClient\Internal;
+namespace Thesis\Http\Client\Internal;
 
+use Thesis\Async\Group;
 use Thesis\Async\LocalKeyedSemaphore;
 use Thesis\Async\Lock;
-use Thesis\Http\Body;
+use Thesis\Http\BodyReader;
+use Thesis\Http\Client\Request;
+use Thesis\Http\Client\Response;
+use Thesis\Http\Internal\Http1\ChunkedReader;
+use Thesis\Http\Internal\Http1\FixedLengthReader;
+use Thesis\Http\Internal\Http1\Framing;
+use Thesis\Http\Internal\Http1\MalformedMessage;
 use Thesis\Http\Method;
-use Thesis\Http\Request;
-use Thesis\Http\Response;
-use Thesis\HttpProtocol\Http1\ChunkedReader;
-use Thesis\HttpProtocol\Http1\FixedLengthReader;
-use Thesis\HttpProtocol\Http1\Framing;
-use Thesis\HttpProtocol\Http1\MalformedMessage;
-use Thesis\HttpProtocol\Http1\RequestHead;
-use Thesis\HttpProtocol\Http1\ResponseHead;
 use Thesis\Io\Buffer;
 use Thesis\Io\ReadFailed;
-use Thesis\Io\UnexpectedEof;
 use Thesis\Net\ClientTls;
 use Thesis\Net\Socket;
-use function Thesis\HttpProtocol\Http1\encodeChunk;
-use function Thesis\HttpProtocol\Http1\encodeLastChunk;
+use function Thesis\Async\async;
+use function Thesis\Http\Internal\Http1\encodeChunk;
+use function Thesis\Http\Internal\Http1\encodeLastChunk;
 use function Thesis\Net\connect;
 
 /**
@@ -69,6 +68,7 @@ final readonly class Http1Transport
         try {
             try {
                 $scheme = strtolower($request->uri->getScheme() ?? '');
+
                 if (!\in_array($scheme, ['http', 'https'], strict: true) || $request->method === Method::CONNECT) {
                     throw new \ValueError('The client requires an HTTP or HTTPS request without tunneling.');
                 }
@@ -87,13 +87,30 @@ final readonly class Http1Transport
 
                 $tls = $scheme === 'https' ? $this->tls : null;
                 $socket = $this->pool->take($origin) ?? ($this->connect)($host, $port, $tls);
+                $protocol = $socket->tls?->alpnProtocol;
+
+                if ($protocol !== null && $protocol !== 'http/1.1') {
+                    throw new ReadFailed('The server negotiated an unsupported protocol.');
+                }
+
                 $socket->write($head->toString());
-                self::writeBody($socket, $body, $head);
+                $buffer = new Buffer();
+                $complete = $head->length === 0;
+                $response = async(function (Group $group) use ($socket, $body, $head, $buffer, &$complete) {
+                    if (!$complete) {
+                        $group->daemon(static function () use ($socket, $body, $head, &$complete) {
+                            self::writeBody($socket, $body, $head);
+                            $complete = true;
+                        }, 'HTTP client upload');
+                    }
+
+                    return ResponseHead::read($buffer, $socket, $head->method, $this->maxResponseHeadBytes);
+                }, 'HTTP client exchange');
             } finally {
                 $body->close();
             }
 
-            return $this->readResponse($socket, $head->method, $origin, $slot);
+            return $this->readResponse($socket, $response, $buffer, $complete, $origin, $slot);
         } catch (\Throwable $error) {
             $socket?->close();
             $slot?->release();
@@ -102,12 +119,13 @@ final readonly class Http1Transport
         }
     }
 
-    private static function writeBody(Socket $socket, Body $body, RequestHead $head): void
+    private static function writeBody(Socket $socket, BodyReader $body, RequestHead $head): void
     {
         $remaining = $head->length;
 
         while ($head->framing !== Framing::None && ($remaining === null || $remaining > 0)) {
             $bytes = $body->read(min(8192, $remaining ?? 8192));
+
             if ($bytes === null) {
                 if ($remaining !== null) {
                     throw new ReadFailed('The request body ended before its declared length.');
@@ -117,6 +135,7 @@ final readonly class Http1Transport
             }
 
             $socket->write($head->framing === Framing::Chunked ? encodeChunk($bytes) : $bytes);
+
             if ($remaining !== null) {
                 $remaining -= \strlen($bytes);
             }
@@ -127,44 +146,23 @@ final readonly class Http1Transport
         }
     }
 
-    /**
-     * @param non-empty-string $method
-     */
-    private function readResponse(Socket $socket, string $method, string $origin, Lock $slot): Response
-    {
-        $buffer = new Buffer();
-        $head = null;
-        $remaining = $this->maxResponseHeadBytes;
-        do {
-            if ($remaining <= 0) {
-                throw new MalformedMessage("The response heads exceed {$this->maxResponseHeadBytes} bytes.");
-            }
-
-            try {
-                $buffer->fillUntil($socket, "\r\n\r\n", $remaining);
-            } catch (UnexpectedEof) {
-                if ($head === null && $buffer->count() === 0) {
-                    throw new ReadFailed('The peer closed the connection before sending a response.');
-                }
-
-                throw new MalformedMessage('The connection ended in a response head.');
-            } catch (\OverflowException) {
-                throw new MalformedMessage("The response heads exceed {$this->maxResponseHeadBytes} bytes.");
-            }
-
-            $bytes = $buffer->readUntil("\r\n\r\n");
-            \assert($bytes !== null);
-            $remaining -= \strlen($bytes) + 4;
-            $head = ResponseHead::parse($bytes, $method);
-            if ($head->status === 101) {
-                throw new MalformedMessage('The server switched protocols without an upgrade request.');
-            }
-        } while ($head->status < 200);
+    private function readResponse(
+        Socket $socket,
+        ResponseHead $head,
+        Buffer $buffer,
+        bool $uploaded,
+        string $origin,
+        Lock $slot,
+    ): Response {
+        if ($head->status === 101) {
+            throw new MalformedMessage('The server switched protocols without an upgrade request.');
+        }
 
         $pool = \WeakReference::create($this->pool);
-        $release = static function (Socket $socket, bool $complete) use ($pool, $origin, $buffer, $head, $slot) {
+        $release = static function (Socket $socket, bool $complete) use ($pool, $origin, $buffer, $head, $slot, $uploaded) {
             $owner = $pool->get();
-            if ($complete && $owner !== null && $head->isPersistent && $buffer->count() === 0) {
+
+            if ($complete && $uploaded && $owner !== null && $head->isPersistent && $buffer->count() === 0) {
                 $owner->release($origin, $socket);
             } else {
                 $socket->close();

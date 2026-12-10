@@ -2,13 +2,13 @@
 
 declare(strict_types=1);
 
-namespace Thesis\HttpClient;
+namespace Thesis\Http;
 
-use Thesis\Http\ClientMiddleware;
-use Thesis\Http\Request;
-use Thesis\Http\Response;
-use Thesis\HttpClient\Internal\Http1Transport;
-use Thesis\HttpClient\Internal\Pipeline;
+use Thesis\Http\Client\Internal\Http1Transport;
+use Thesis\Http\Client\Middleware;
+use Thesis\Http\Client\Next;
+use Thesis\Http\Client\Request;
+use Thesis\Http\Client\Response;
 use Thesis\Net\ClientTls;
 use Thesis\Net\Socket;
 
@@ -23,17 +23,17 @@ final readonly class Client
     private \Closure $dispatch;
 
     /**
+     * @param iterable<Middleware> $middleware outermost first
      * @param positive-int $maxConnectionsPerOrigin
      * @param non-negative-int $maxIdleConnections
-     * @param list<ClientMiddleware> $middleware outermost first
      * @param null|callable(non-empty-string, int<0, 65535>, ?ClientTls): Socket $connector opens a socket to the origin
      * @param positive-int $maxResponseHeadBytes combined limit for informational heads and the final head per exchange
      */
     public function __construct(
+        iterable $middleware = [],
         ClientTls $tls = new ClientTls(),
         int $maxConnectionsPerOrigin = 10,
         int $maxIdleConnections = 32,
-        array $middleware = [new FollowRedirects(), new DecodeContent()],
         ?callable $connector = null,
         int $maxResponseHeadBytes = 64 * 1024,
     ) {
@@ -44,34 +44,22 @@ final readonly class Client
             connector: $connector,
             maxResponseHeadBytes: $maxResponseHeadBytes,
         );
-        $this->dispatch = Pipeline::wrap($transport->send(...), $middleware);
+        $this->dispatch = Next::wrap($transport->send(...), $middleware);
     }
 
     /**
-     * Sends a GET for a URL string. Returns when the final response head arrives.
-     */
-    public function send(Request|string $request): Response
-    {
-        return ($this->dispatch)(\is_string($request) ? Request::get($request) : $request);
-    }
-
-    /**
-     * Closes the response body when the callback returns or throws.
+     * Returns when the final headers arrive. The caller owns the response body.
      *
-     * @template T
-     * @param callable(Response): T $consume
-     * @return T
-     * @throws \Throwable if the callback throws
+     * @throws \Throwable if middleware or the exchange fails
      */
-    public function withResponse(Request|string $request, callable $consume): mixed
+    public function send(Request $request): Response
     {
-        $response = $this->send($request);
-        $body = $response->takeBody();
+        $request = $request->forSend();
 
         try {
-            return $consume($response->withBody($body));
+            return ($this->dispatch)($request);
         } finally {
-            $body->close();
+            $request->closeBody();
         }
     }
 }

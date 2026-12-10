@@ -2,18 +2,19 @@
 
 declare(strict_types=1);
 
-namespace Thesis\HttpClient\Internal;
+namespace Thesis\Http\Client\Internal;
 
+use Thesis\Http\BodyReader;
 use Thesis\Http\Headers;
-use Thesis\Http\StreamingBody;
 use Thesis\Io\Buffer;
+use Thesis\Io\ExclusiveReader;
 use Thesis\Io\Reader;
 use const Thesis\Http\EMPTY_HEADERS;
 
 /**
  * @internal
  */
-final class UntilCloseReader extends StreamingBody
+final class UntilCloseReader extends ExclusiveReader implements BodyReader
 {
     #[\Override]
     public ?int $size {
@@ -37,7 +38,7 @@ final class UntilCloseReader extends StreamingBody
 
     private function __clone() {}
 
-    protected function readPayload(int $max): ?string
+    protected function doRead(int $max): ?string
     {
         $available = $this->buffer->count();
 

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Thesis\HttpClient\Internal;
+namespace Thesis\Http\Client\Internal;
 
 use Thesis\Io\IoException;
 use Thesis\Net\Socket;
@@ -74,6 +74,7 @@ final class ConnectionPool
         \assert(isset($this->idle[$origin][$id]));
         $socket = $this->idle[$origin][$id];
         unset($this->idle[$origin][$id], $this->origins[$id]);
+
         if (($this->idle[$origin] ?? []) === []) {
             unset($this->idle[$origin]);
         }
